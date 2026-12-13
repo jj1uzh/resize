@@ -1,179 +1,211 @@
 import './ResizeApp.css'
-import { useCallback, useEffect, useRef, useState } from "react"
-import { resize, rotate, useImage } from '../lib/image'
+import { useCallback, useEffect, useState, type DragEvent } from 'react'
 import { Header } from '../components/Header'
+import { ErrorMessage } from '../components/ErrorMessage'
+import { CropControls } from './components/CropControls'
+import { ImageInputBar } from './components/ImageInputBar'
+import { ImageStage } from './components/ImageStage'
+import { ResizeControls } from './components/ResizeControls'
+import { RotateControls } from './components/RotateControls'
+import {
+  canvasToBlob,
+  canvasToPngBlob,
+  SUPPORTED_IMAGE_TYPES,
+} from './imageProcessor'
+import type { ImageAsset, ImageMimeType } from './types'
+import { useImageEditor } from './useImageEditor'
 
-export default function ResizeApp() {
-  const [originalImageSrc, setOriginalImageSrc] = useState<string | undefined>(undefined)
-  const originalImage = useRef<HTMLImageElement>(null)
-  const [resizingWidth, setResizingWidth] = useState<number | undefined>(undefined)
-  const [resizingHeight, setResizingHeight] = useState<number | undefined>(undefined)
-  const [originalWidth, setOriginalWidth] = useState<number | undefined>(undefined)
-  const [originalHeight, setOriginalHeight] = useState<number | undefined>(undefined)
-  const [keepsRatio, setKeepsRatio] = useState<boolean>(true)
-  const [rotationAngle, setRotationAngle] = useState<number>(0)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+interface ResizeAppProps {
+  initialAsset?: ImageAsset
+}
 
-  const pasteFromClipboard = useCallback(async () => {
-    try {
-      const contents = await navigator.clipboard.read()
-      for (const content of contents) {
-        const supportedTypes = ['image/png', 'image/jpeg']
-        const imageType = supportedTypes.find(type => content.types.includes(type))
+function getFileExtension(mimeType: ImageMimeType): string {
+  switch (mimeType) {
+    case 'image/jpeg':
+      return 'jpg'
+    case 'image/webp':
+      return 'webp'
+    case 'image/png':
+    default:
+      return 'png'
+  }
+}
 
-        if (!imageType) {
-          throw new Error('Not a supported image file (PNG or JPEG)')
-        }
+export default function ResizeApp({ initialAsset }: ResizeAppProps = {}) {
+  const editor = useImageEditor()
+  const { loadAsset, loadBlob, setErrorMessage } = editor
+  const [isFileDragOver, setIsFileDragOver] = useState(false)
 
-        const blob = await content.getType(imageType)
-        const dataURL = URL.createObjectURL(blob)
-        setOriginalImageSrc(dataURL)
-      }
-    } catch (e) {
-      setErrorMessage(e instanceof Error ? e.message : 'Failed to paste image from clipboard')
-    }
-  }, [])
-
-  const main = useRef<HTMLElement>(null)
   useEffect(() => {
-    const mainRef = main.current
-    if (!mainRef) {
-      return
+    if (initialAsset) {
+      loadAsset(initialAsset)
     }
-    function onPaste(event: ClipboardEvent) {
-      event.preventDefault()
-      const data = event.clipboardData
-      if (data === null) {
+  }, [initialAsset, loadAsset])
+
+  useEffect(() => {
+    function handleWindowPaste(event: ClipboardEvent) {
+      const items = event.clipboardData?.items
+      if (!items) {
         return
       }
-      for (const item of data.items) {
-        if (item.type === 'image/png' || item.type === 'image/jpeg') {
+
+      for (const item of items) {
+        if ((SUPPORTED_IMAGE_TYPES as readonly string[]).includes(item.type)) {
           const file = item.getAsFile()
-          if (file === null) continue
-          const dataURL = URL.createObjectURL(file)
-          setOriginalImageSrc(dataURL)
+          if (file) {
+            event.preventDefault()
+            void loadBlob(file)
+            return
+          }
         }
       }
     }
-    mainRef.addEventListener('paste', onPaste)
+
+    window.addEventListener('paste', handleWindowPaste)
     return () => {
-      mainRef.removeEventListener('paste', onPaste)
+      window.removeEventListener('paste', handleWindowPaste)
+    }
+  }, [loadBlob])
+
+  const handleDragOver = useCallback((event: DragEvent<HTMLElement>) => {
+    if (event.dataTransfer?.types?.includes('Files')) {
+      event.preventDefault()
+      setIsFileDragOver(true)
     }
   }, [])
 
-  useEffect(() => {
-    if (originalImage.current) {
-      originalImage.current.onload = () => {
-        setResizingWidth(originalImage.current!.naturalWidth)
-        setResizingHeight(originalImage.current!.naturalHeight)
-        setOriginalWidth(originalImage.current!.naturalWidth)
-        setOriginalHeight(originalImage.current!.naturalHeight)
+  const handleDragLeave = useCallback((event: DragEvent<HTMLElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsFileDragOver(false)
+    }
+  }, [])
+
+  const handleDrop = useCallback(
+    (event: DragEvent<HTMLElement>) => {
+      setIsFileDragOver(false)
+      const file = event.dataTransfer?.files?.[0]
+      if (!file) {
+        return
       }
-    }
-  }, [])
+      event.preventDefault()
+      void loadBlob(file)
+    },
+    [loadBlob],
+  )
 
-  function changeWidth(toWidth: number) {
-    if (keepsRatio && originalHeight && originalWidth) {
-      setResizingHeight(toWidth * originalHeight / originalWidth)
+  const handleCopyOutput = useCallback(async () => {
+    if (!editor.renderedOutput) {
+      return
     }
-    setResizingWidth(toWidth)
-  }
-  function changeHeight(toHeight: number) {
-    if (keepsRatio && originalHeight && originalWidth) {
-      setResizingWidth(toHeight * originalWidth / originalHeight)
+    try {
+      const blob = await canvasToPngBlob(editor.renderedOutput.canvas)
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'image/png': blob }),
+      ])
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Failed to copy image to clipboard',
+      )
     }
-    setResizingHeight(toHeight)
-  }
+  }, [editor.renderedOutput, setErrorMessage])
 
-  function rotateRight() {
-    setRotationAngle((prevAngle) => (prevAngle + 90) % 360)
-  }
-
-  function rotateLeft() {
-    setRotationAngle((prevAngle) => (prevAngle - 90 + 360) % 360)
-  }
+  const handleDownloadOutput = useCallback(async () => {
+    if (!editor.renderedOutput) {
+      return
+    }
+    try {
+      const { canvas, mimeType } = editor.renderedOutput
+      const blob = await canvasToBlob(canvas, mimeType)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `edited.${getFileExtension(mimeType)}`
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Failed to download image',
+      )
+    }
+  }, [editor.renderedOutput, setErrorMessage])
 
   return (
     <>
       <Header />
-    <main ref={main}>
-      <title>Resize</title>
-      <h1>Resize</h1>
-      {errorMessage && <ErrorMessage message={errorMessage} onClose={() => setErrorMessage(null)} />}
-      <button onClick={pasteFromClipboard}>Paste from clipboard</button>
-      <span> or C-v</span>
-      <div>
-        <h2>Original</h2>
-        <img id="preview-original" src={originalImageSrc} ref={originalImage} />
-      </div>
-      <div>
-        <h2>Resized</h2>
-        <div>
-          <label>Width<input type="number" value={resizingWidth} onChange={(e) => changeWidth(parseInt(e.target.value))} /></label>
-          <label>Height<input type="number" value={resizingHeight} onChange={(e) => changeHeight(parseInt(e.target.value))} /></label>
-          <button onClick={() => { setResizingWidth(originalWidth); setResizingHeight(originalHeight) }}>Reset</button>
-          <label><input type="checkbox" checked={keepsRatio} onChange={(e) => setKeepsRatio(e.target.checked)} />Keep Ratio</label>
+      <main
+        className={`resize-page${isFileDragOver ? ' resize-page--file-drag' : ''}`}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        <title>Resize</title>
+        <div className="resize-page__header">
+          <h1>Resize</h1>
         </div>
-        <div>
-          <button onClick={rotateLeft}>Rotate Left</button>
-          <button onClick={rotateRight}>Rotate Right</button>
-          {rotationAngle > 0 && <span> Rotation: {rotationAngle}°</span>}
-          {rotationAngle > 0 && <button onClick={() => setRotationAngle(0)}>Reset Rotation</button>}
+
+        {editor.errorMessage && (
+          <ErrorMessage
+            message={editor.errorMessage}
+            onClose={editor.dismissError}
+          />
+        )}
+
+        <ImageInputBar
+          hasImage={editor.renderedOutput !== null}
+          canUndo={editor.canUndo}
+          canRedo={editor.canRedo}
+          isModified={editor.isModified}
+          onPasteFromClipboard={() => void editor.pasteFromClipboard()}
+          onSelectFile={(file) => void loadBlob(file)}
+          onUndo={editor.undo}
+          onRedo={editor.redo}
+          onResetAll={editor.resetAll}
+          onCopyOutput={() => void handleCopyOutput()}
+          onDownloadOutput={() => void handleDownloadOutput()}
+        />
+
+        <div className="resize-workspace">
+          {editor.workingBase && (
+            <aside className="tool-panel" aria-label="Image editing tools">
+              <CropControls
+                selection={editor.selection}
+                disabled={!editor.renderedOutput}
+                onCrop={editor.cropSelection}
+                onClearRegion={editor.clearSelection}
+              />
+
+              <ResizeControls
+                width={editor.transforms.width}
+                height={editor.transforms.height}
+                keepRatio={editor.transforms.keepRatio}
+                baseWidth={editor.workingBase.width}
+                baseHeight={editor.workingBase.height}
+                onChangeWidth={editor.setWidth}
+                onChangeHeight={editor.setHeight}
+                onChangeKeepRatio={editor.setKeepRatio}
+                onResetSize={editor.resetSize}
+              />
+
+              <RotateControls
+                rotation={editor.transforms.rotation}
+                onRotateLeft={editor.rotateLeft}
+                onRotateRight={editor.rotateRight}
+                onResetRotation={editor.resetRotation}
+              />
+            </aside>
+          )}
+
+          <ImageStage
+            renderedOutput={editor.renderedOutput}
+            originalSize={editor.originalAsset}
+            selection={editor.selection}
+            onChangeSelection={editor.setSelection}
+            onClearSelection={editor.clearSelection}
+          />
         </div>
-        {originalImageSrc && resizingWidth && resizingHeight &&
-          <ResizedImage
-            originalImageSrc={originalImageSrc}
-            width={resizingWidth}
-            height={resizingHeight}
-            rotationAngle={rotationAngle} />}
-      </div>
-    </main>
+      </main>
     </>
-  )
-}
-
-// Error Message Component
-function ErrorMessage({ message, onClose }: { message: string, onClose: () => void }) {
-  return (
-    <div className="error-message">
-      <span>{message}</span>
-      <button onClick={onClose} aria-label="Close error message">×</button>
-    </div>
-  );
-}
-
-function ResizedImage({ originalImageSrc, width, height, rotationAngle }: { originalImageSrc: string, width: number, height: number, rotationAngle: number }) {
-  const originalImage = useImage(originalImageSrc)
-  const [finalImageSrc, setFinalImageSrc] = useState<string | undefined>(undefined)
-
-  useEffect(() => {
-    if (originalImage) {
-      // First resize the image
-      const resizedImageSrc = resize(originalImage, width, height)
-
-      // If there's rotation to be applied
-      if (rotationAngle !== 0) {
-        // Create a temporary image with the resized image
-        const tempImage = new Image()
-        tempImage.onload = () => {
-          // Then rotate the resized image
-          const rotatedImageSrc = rotate(tempImage, rotationAngle)
-          setFinalImageSrc(rotatedImageSrc)
-        }
-        tempImage.src = resizedImageSrc
-      } else {
-        setFinalImageSrc(resizedImageSrc)
-      }
-    }
-  }, [originalImage, width, height, rotationAngle])
-
-  // Determine correct CSS classes/styles based on rotation
-  // This ensures the container adjusts to the rotated dimensions
-  const imageStyle = rotationAngle % 180 === 90 || rotationAngle % 180 === 270
-    ? { maxWidth: '100%', height: 'auto' }
-    : {};
-
-  return (
-    <img id="preview-resized" src={finalImageSrc} style={imageStyle} />
   )
 }
